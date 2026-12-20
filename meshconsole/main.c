@@ -75,6 +75,67 @@ void BreakSink(int s)
 }
 #endif
 
+
+#if defined(_POSIX) && defined(__linux__)
+#include <pthread.h>
+#include <syslog.h>
+#include <time.h>
+// ---------------------------------------------------------------------------
+// Event loop watchdog (Linux)
+//
+// The agent runs everything on one chain thread. If that thread wedges (blocking resolver call,
+// stalled TLS handshake, runaway script...), the keepalive, reconnect logic and the SIGTERM handler
+// all stop, because they are all serviced by that same loop. This watchdog runs on its own thread,
+// outside the loop: the chain bumps a heartbeat counter from a timer, and if the counter stops
+// advancing the process exits non-zero so that the service manager (Restart=on-failure) replaces it.
+//
+// Configure with the MESHAGENT_LOOP_WATCHDOG environment variable (seconds). Default 300, 0 disables.
+// ---------------------------------------------------------------------------
+#define MESH_LOOP_WATCHDOG_DEFAULT_SECONDS 300
+#define MESH_LOOP_HEARTBEAT_SECONDS 5
+static volatile unsigned long long g_loopHeartbeat = 0;
+static int g_loopWatchdogSeconds = MESH_LOOP_WATCHDOG_DEFAULT_SECONDS;
+
+static void MeshLoopHeartbeat(void *chain)
+{
+	++g_loopHeartbeat;
+	ILibLifeTime_AddEx(ILibGetBaseTimer(chain), chain, MESH_LOOP_HEARTBEAT_SECONDS * 1000, MeshLoopHeartbeat, NULL);
+}
+static void* MeshLoopWatchdogThread(void *arg)
+{
+	unsigned long long last = g_loopHeartbeat;
+	int stalled = 0;
+	struct timespec ts;
+	ts.tv_sec = MESH_LOOP_HEARTBEAT_SECONDS; ts.tv_nsec = 0;
+	UNREFERENCED_PARAMETER(arg);
+
+	while (1)
+	{
+		nanosleep(&ts, NULL);
+		if (g_loopHeartbeat != last) { last = g_loopHeartbeat; stalled = 0; continue; }
+		stalled += MESH_LOOP_HEARTBEAT_SECONDS;
+		if (stalled >= g_loopWatchdogSeconds)
+		{
+			openlog("meshagent", LOG_PID, LOG_DAEMON);
+			syslog(LOG_CRIT, "event loop stalled for %d seconds, exiting so the service manager can restart the agent", stalled);
+			fprintf(stderr, "meshagent: event loop stalled for %d seconds, exiting\n", stalled);
+			_exit(70);
+		}
+	}
+	return NULL;
+}
+static void MeshLoopWatchdogStart(MeshAgentHostContainer *agent)
+{
+	pthread_t t;
+	char *env = getenv("MESHAGENT_LOOP_WATCHDOG");
+	if (env != NULL) { g_loopWatchdogSeconds = atoi(env); }
+	if (g_loopWatchdogSeconds <= 0) { return; }
+	if (g_loopWatchdogSeconds < 6 * MESH_LOOP_HEARTBEAT_SECONDS) { g_loopWatchdogSeconds = 6 * MESH_LOOP_HEARTBEAT_SECONDS; }
+	MeshLoopHeartbeat(agent->chain);
+	if (pthread_create(&t, NULL, MeshLoopWatchdogThread, NULL) == 0) { pthread_detach(t); }
+}
+#endif
+
 #if defined(_LINKVM) && defined(__APPLE__)
 extern void* kvm_server_mainloop(void *parm);
 extern void senddebug(int val);
@@ -424,6 +485,9 @@ char* crashMemory = ILib_POSIX_InstallCrashHandler(argv[0]);
 	agentHost = MeshAgent_Create(capabilities);
 	agentHost->meshCoreCtx_embeddedScript = integratedJavaScript;
 	agentHost->meshCoreCtx_embeddedScriptLen = integratedJavaScriptLen;
+#if defined(_POSIX) && defined(__linux__)
+	MeshLoopWatchdogStart(agentHost);
+#endif
 	while (MeshAgent_Start(agentHost, argc, argv) != 0);
 	retCode = agentHost->exitCode;
 	MeshAgent_Destroy(agentHost);

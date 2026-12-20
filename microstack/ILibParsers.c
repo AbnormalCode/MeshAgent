@@ -1766,8 +1766,24 @@ void ILibChain_SafeAddSink(void *object)
 }
 
 #ifdef _POSIX
+#ifdef __linux__
+static void ILibChain_TerminateFallback(int signum)
+{
+	// Grace period after SIGTERM expired. The chain thread never serviced the stop request, so it is wedged.
+	_exit(0);
+}
+#endif
 void ILibChain_SignalSink(int signum)
 {
+#ifdef __linux__
+	if (signum == SIGTERM)
+	{
+		// Signals are normally relayed to the chain thread through a pipe. If that thread is wedged, the
+		// request is never read, so arm a hard exit. Only async-signal-safe calls are used here.
+		signal(SIGALRM, ILibChain_TerminateFallback);
+		alarm(5);
+	}
+#endif
 	if (g_signalHandlers[signum] != NULL)
 	{
 		void *node = ILibLinkedList_GetNode_Head(g_signalHandlers[signum]);
