@@ -14,11 +14,13 @@ agents, and a manually installed binary is replaced on the next connection unles
 
 ## 1. Before you tag
 
-- **Check that GitHub Actions run for this repository.** At the time of writing the repository has
-  only ever had two manual Windows builds. Nothing ran for pushes or pull requests, including the
-  merge of the loop watchdog work. Open the repository's Actions settings, make sure Actions are
-  enabled, then push any branch and confirm that "Linux Build" starts. A tag pushed while Actions are
-  off produces nothing.
+- **Check that the workflows really start.** All workflows are enabled, but at the time of writing
+  the repository's run history holds only two manual Windows builds (October 2026). No run was
+  recorded for a push, a pull request, or the merge of the loop watchdog work to `master`, although
+  `Linux Build` is configured to run on every push. Before tagging, look at the Actions tab, then
+  push a branch and confirm that "Linux Build" starts. If it does not, find out why first (for
+  example an organisation or repository policy on which actions may run, or pushes made with a token
+  that does not trigger workflows); a tag pushed in that state may produce no release.
 - Make sure the commit you tag is on `master` and its checks are green.
 
 ## 2. Create the release
