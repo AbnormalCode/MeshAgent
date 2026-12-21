@@ -3650,7 +3650,7 @@ void MeshServer_ControlChannel_IdleTimeout_PongTimeout(void *object)
 		printf("AgentCore/MeshServer_ControlChannel_IdleTimeout(): PONG TIMEOUT\n");
 		ILIBLOGMESSAGEX("AgentCore/MeshServer_ControlChannel_IdleTimeout(): PONG TIMEOUT");
 	}
-	ILibWebClient_Disconnect(agent->controlChannel);
+	if (agent->controlChannel != NULL) { ILibWebClient_Disconnect(agent->controlChannel); }
 	agent->controlChannel = NULL;
 }
 void MeshServer_ControlChannel_IdleTimeout(ILibWebClient_StateObject WebStateObject, void *user)
@@ -3663,6 +3663,7 @@ void MeshServer_ControlChannel_IdleTimeout(ILibWebClient_StateObject WebStateObj
 		ILIBLOGMESSAGEX("AgentCore/MeshServer_ControlChannel_IdleTimeout(): Sending Ping");
 	}
 
+	ILibLifeTime_Remove(ILibGetBaseTimer(agent->chain), Agent2PingData(agent)); // Never keep two pong timers pending (the network-change probe can overlap the idle ping)
 	ILibLifeTime_Add(ILibGetBaseTimer(agent->chain), Agent2PingData(agent), 5, MeshServer_ControlChannel_IdleTimeout_PongTimeout, NULL);
 	ILibWebClient_WebSocket_Ping(WebStateObject);
 	ILibWebClient_SetTimeout(WebStateObject, agent->controlChannel_idleTimeout_seconds, MeshServer_ControlChannel_IdleTimeout, user);
@@ -4826,6 +4827,14 @@ void MeshAgent_AgentMode_IPAddressChanged_Handler(ILibIPAddressMonitor sender, v
 
 		agentHost->retryTime = 3000;
 		ILibLifeTime_AddEx(ILibGetBaseTimer(agentHost->chain), agentHost, agentHost->retryTime, (ILibLifeTime_OnCallback)MeshServer_ConnectEx, NULL);
+	}
+	else if (agentHost->serverConnectionState == 2 && agentHost->controlChannel != NULL)
+	{
+		// We believe we are connected, but the network just changed, so the socket may be dead.
+		// Probe it now: if no pong arrives within 5 seconds, the control channel is dropped and re-established,
+		// rather than waiting for the next idle ping (up to controlChannel_idleTimeout_seconds).
+		ILibRemoteLogging_printf(ILibChainGetLogger(agentHost->chain), ILibRemoteLogging_Modules_Microstack_Generic | ILibRemoteLogging_Modules_ConsolePrint, ILibRemoteLogging_Flags_VerbosityLevel_1, "Network State Change detected... Probing control channel");
+		MeshServer_ControlChannel_IdleTimeout(agentHost->controlChannel, agentHost);
 	}
 }
 

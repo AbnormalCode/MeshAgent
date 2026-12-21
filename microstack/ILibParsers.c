@@ -10971,6 +10971,92 @@ int ILibInetCompare(struct sockaddr* addr1, struct sockaddr* addr2, int compare)
 	return 1;
 }
 
+#ifndef WIN32
+#include <pthread.h>
+#include <errno.h>
+#include <time.h>
+// getaddrinfo() has no timeout of its own and runs on the chain thread. A stalled resolver (NSS module,
+// vanished nameserver after a link flap...) would freeze the whole agent, so the lookup runs on a helper
+// thread and the caller gives up after ILIB_RESOLVE_TIMEOUT_SECONDS. A late result is freed by the helper.
+#define ILIB_RESOLVE_TIMEOUT_SECONDS 10
+typedef struct ILibResolveJob
+{
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	int refs;
+	int done;
+	int ret;
+	struct addrinfo *result;
+	struct addrinfo hints;
+	char *hostname;
+	char *service;
+} ILibResolveJob;
+static void ILibResolveJob_Release(ILibResolveJob *job)
+{
+	int last;
+	pthread_mutex_lock(&job->lock);
+	last = (--job->refs == 0);
+	pthread_mutex_unlock(&job->lock);
+	if (!last) { return; }
+	if (job->result != NULL) { freeaddrinfo(job->result); }
+	free(job->hostname); free(job->service);
+	pthread_mutex_destroy(&job->lock); pthread_cond_destroy(&job->cond);
+	free(job);
+}
+static void* ILibResolveJob_Thread(void *arg)
+{
+	ILibResolveJob *job = (ILibResolveJob*)arg;
+	struct addrinfo *res = NULL;
+	int r = getaddrinfo(job->hostname, job->service, &job->hints, &res);
+	pthread_mutex_lock(&job->lock);
+	job->ret = r;
+	job->result = (r == 0) ? res : NULL;
+	job->done = 1;
+	pthread_cond_signal(&job->cond);
+	pthread_mutex_unlock(&job->lock);
+	ILibResolveJob_Release(job);
+	return NULL;
+}
+// Returns 0 on success (caller owns *result and must freeaddrinfo it), or non-zero on failure/timeout
+static int ILibGetAddrInfoTimeout(const char *hostname, const char *service, const struct addrinfo *hints, struct addrinfo **result)
+{
+	ILibResolveJob *job = (ILibResolveJob*)calloc(1, sizeof(ILibResolveJob));
+	pthread_t t;
+	struct timespec dl;
+	int r = EAI_AGAIN;
+	*result = NULL;
+	if (job == NULL) { return getaddrinfo(hostname, service, hints, result); }
+	pthread_mutex_init(&job->lock, NULL);
+	pthread_cond_init(&job->cond, NULL);
+	job->refs = 2;
+	job->hints = *hints;
+	job->hostname = hostname != NULL ? strdup(hostname) : NULL;
+	job->service = service != NULL ? strdup(service) : NULL;
+	if (pthread_create(&t, NULL, ILibResolveJob_Thread, job) != 0)
+	{
+		ILibResolveJob_Release(job); ILibResolveJob_Release(job);
+		return getaddrinfo(hostname, service, hints, result); // Could not start a thread, fall back to blocking lookup
+	}
+	pthread_detach(t);
+	clock_gettime(CLOCK_REALTIME, &dl);
+	dl.tv_sec += ILIB_RESOLVE_TIMEOUT_SECONDS;
+	pthread_mutex_lock(&job->lock);
+	while (!job->done)
+	{
+		if (pthread_cond_timedwait(&job->cond, &job->lock, &dl) == ETIMEDOUT) { break; }
+	}
+	if (job->done)
+	{
+		r = job->ret;
+		*result = job->result;
+		job->result = NULL; // Ownership moves to the caller
+	}
+	pthread_mutex_unlock(&job->lock);
+	ILibResolveJob_Release(job);
+	return r;
+}
+#endif
+
 int ILibResolveEx3(char* hostname, char *service, struct sockaddr_in6* addr6, int addr6Count)
 {
 	int r, i = 0;
@@ -11013,7 +11099,7 @@ int ILibResolveEx3(char* hostname, char *service, struct sockaddr_in6* addr6, in
 	r = GetAddrInfoW(hname, svc, &hints, &result);
 	if (r != 0) { if (result != NULL) { FreeAddrInfoW(result); } return 0; }
 #else
-	r = getaddrinfo(hostname, service, &hints, &result);
+	r = ILibGetAddrInfoTimeout(hostname, service, &hints, &result);
 	if (r != 0) { if (result != NULL) { freeaddrinfo(result); } return 0; }
 #endif
 
