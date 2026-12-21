@@ -63,6 +63,7 @@ typedef enum ILibAsyncSocket_SendStatus
 	ILibAsyncSocket_SEND_ON_CLOSED_SOCKET_ERROR	= -4, /*!< A send operation was attmepted on a closed socket */
 	ILibAsyncSocket_BUFFER_TOO_LARGE = -5
 }ILibAsyncSocket_SendStatus;
+extern unsigned int ILibAsyncSocket_MaxPendingSendBytes; // Max unsent bytes queued per socket before it is closed (0 = unlimited)
 
 /*! \enum ILibAsyncSocket_MemoryOwnership
 \brief Enumeration values for Memory Ownership of variables

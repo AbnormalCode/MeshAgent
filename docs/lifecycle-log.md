@@ -25,3 +25,14 @@ last 64 lifecycle events to the log, writes a line to syslog (`meshagent`), and 
 The management channel cannot deliver anything while the loop is wedged, so the file on disk is
 the source of truth. Read it from the host (`tail -n 100 meshagent.log`) or, once the agent has
 been restarted, through the server.
+
+## Send queue cap
+
+Data a peer has not accepted yet is queued in memory per socket. A dead or stalled peer (for
+example a half-open TCP connection after a link flap) used to let that queue grow without limit.
+Each socket is now limited to 64 MiB of unsent data. When the limit is exceeded the socket is closed
+and `Socket send queue exceeded ...` is written to the lifecycle log. Change the limit with the
+`MESHAGENT_MAX_PENDING_SEND_MB` environment variable (`0` removes the limit).
+
+A producer that ignores backpressure and writes more than the limit in one burst to a healthy but
+slower peer will also be cut off, so very large transfers should respect `write()` returning `false`.

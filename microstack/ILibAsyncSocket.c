@@ -505,6 +505,10 @@ void ILibAsyncSocket_ClearPendingSend(ILibAsyncSocket_SocketModule socketModule)
 	}
 }
 
+// Upper bound on bytes queued for one socket that the peer has not accepted yet. Beyond this the peer is dead or
+// hopelessly slow, and queueing more only grows the heap, so the socket is closed instead. 0 = unlimited.
+unsigned int ILibAsyncSocket_MaxPendingSendBytes = 64 * 1024 * 1024;
+
 void ILibAsyncSocket_SendError(ILibAsyncSocket_SocketModule socketModule)
 {
 	struct ILibAsyncSocketModule *module = (struct ILibAsyncSocketModule*)socketModule;
@@ -548,6 +552,7 @@ ILibAsyncSocket_SendStatus ILibAsyncSocket_SendTo_MultiWrite(ILibAsyncSocket_Soc
 	// If the socket is empty, return now.
 	if (socketModule == NULL) return ILibAsyncSocket_SEND_ON_CLOSED_SOCKET_ERROR;
 	int notok = 0;
+	int capHit = 0;
 
 	va_list vlist;
 	va_start(vlist, count); 
@@ -578,6 +583,12 @@ ILibAsyncSocket_SendStatus ILibAsyncSocket_SendTo_MultiWrite(ILibAsyncSocket_Soc
 			if (UserFree == ILibAsyncSocket_MemoryOwnership_CHAIN) { free(buffer); }
 		}
 		va_end(vlist); 
+
+		if (notok == 0 && ILibAsyncSocket_MaxPendingSendBytes != 0 && (uint64_t)module->PendingBytesToSend + (uint64_t)module->writeBioBuffer->length > (uint64_t)ILibAsyncSocket_MaxPendingSendBytes)
+		{
+			ILibLifecycleLog("Socket send queue exceeded %u bytes (%u pending, %u buffered), closing socket", ILibAsyncSocket_MaxPendingSendBytes, module->PendingBytesToSend, (unsigned int)module->writeBioBuffer->length);
+			notok = 1; // Handled by the BUFFER_TOO_LARGE branch below
+		}
 	
 		if (notok == 0)
 		{
@@ -683,6 +694,12 @@ ILibAsyncSocket_SendStatus ILibAsyncSocket_SendTo_MultiWrite(ILibAsyncSocket_Soc
 		bufferLen = va_arg(vlist, size_t);
 		UserFree =  va_arg(vlist, ILibAsyncSocket_MemoryOwnership);
 
+		if (capHit != 0)
+		{
+			// Already closing this socket, discard whatever else was passed in this call
+			if (UserFree == ILibAsyncSocket_MemoryOwnership_CHAIN) { free(buffer); }
+			continue;
+		}
 		if (bufferLen > INT32_MAX || notok != 0)
 		{
 			notok = 1;
@@ -691,6 +708,14 @@ ILibAsyncSocket_SendStatus ILibAsyncSocket_SendTo_MultiWrite(ILibAsyncSocket_Soc
 		}
 		if (module->PendingSend_Tail != NULL || module->FinConnect == 0)
 		{
+			if (ILibAsyncSocket_MaxPendingSendBytes != 0 && (uint64_t)module->PendingBytesToSend + (uint64_t)bufferLen > (uint64_t)ILibAsyncSocket_MaxPendingSendBytes)
+			{
+				// Peer is not draining the queue. Stop queueing, and close the socket below (still holding the send lock).
+				ILibLifecycleLog("Socket send queue exceeded %u bytes (%u pending), closing socket", ILibAsyncSocket_MaxPendingSendBytes, module->PendingBytesToSend);
+				if (UserFree == ILibAsyncSocket_MemoryOwnership_CHAIN) { free(buffer); }
+				capHit = 1;
+				continue;
+			}
 			// There are still bytes that are pending to be sent, or pending connection, so we need to queue this up
 			data = (ILibAsyncSocket_SendData*)ILibMemory_Allocate(sizeof(ILibAsyncSocket_SendData), 0, NULL, NULL);
 			data->bufferSize = (int)bufferLen; // No dataloss, capped to INT32_MAX
@@ -778,6 +803,11 @@ ILibAsyncSocket_SendStatus ILibAsyncSocket_SendTo_MultiWrite(ILibAsyncSocket_Soc
 	}
 	va_end(vlist); 
 
+	if (capHit != 0)
+	{
+		retVal = ILibAsyncSocket_BUFFER_TOO_LARGE;
+		ILibAsyncSocket_SendError(module); // Expects the send lock to be held, and releases/reacquires it
+	}
 	if (lockOverride == 0) { ILibSpinLock_UnLock(&(module->SendLock)); }
 	if (notok != 0)
 	{

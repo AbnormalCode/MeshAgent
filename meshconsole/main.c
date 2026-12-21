@@ -467,6 +467,10 @@ char* crashMemory = ILib_POSIX_InstallCrashHandler(argv[0]);
 	SetConsoleCtrlHandler((PHANDLER_ROUTINE)CtrlHandler, TRUE); // Set SIGNAL on windows to listen for Ctrl-C
 	ILib_DumpEnabledContext winExceptionContext;
 #elif defined(_POSIX)
+	{
+		char *mp = getenv("MESHAGENT_MAX_PENDING_SEND_MB");
+		if (mp != NULL && atoi(mp) >= 0) { ILibAsyncSocket_MaxPendingSendBytes = (unsigned int)atoi(mp) * 1024u * 1024u; }
+	}
 	signal(SIGPIPE, SIG_IGN); // Set a SIGNAL on Linux to listen for Ctrl-C						  
 	signal(SIGINT, BreakSink);// Shutdown on Ctrl + C
 	{	
