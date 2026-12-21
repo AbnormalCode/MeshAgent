@@ -1766,8 +1766,24 @@ void ILibChain_SafeAddSink(void *object)
 }
 
 #ifdef _POSIX
+#ifdef __linux__
+static void ILibChain_TerminateFallback(int signum)
+{
+	// Grace period after SIGTERM expired. The chain thread never serviced the stop request, so it is wedged.
+	_exit(0);
+}
+#endif
 void ILibChain_SignalSink(int signum)
 {
+#ifdef __linux__
+	if (signum == SIGTERM)
+	{
+		// Signals are normally relayed to the chain thread through a pipe. If that thread is wedged, the
+		// request is never read, so arm a hard exit. Only async-signal-safe calls are used here.
+		signal(SIGALRM, ILibChain_TerminateFallback);
+		alarm(5);
+	}
+#endif
 	if (g_signalHandlers[signum] != NULL)
 	{
 		void *node = ILibLinkedList_GetNode_Head(g_signalHandlers[signum]);
@@ -10955,6 +10971,93 @@ int ILibInetCompare(struct sockaddr* addr1, struct sockaddr* addr2, int compare)
 	return 1;
 }
 
+#ifndef WIN32
+#include <pthread.h>
+#include <errno.h>
+#include <time.h>
+// getaddrinfo() has no timeout of its own and runs on the chain thread. A stalled resolver (NSS module,
+// vanished nameserver after a link flap...) would freeze the whole agent, so the lookup runs on a helper
+// thread and the caller gives up after ILIB_RESOLVE_TIMEOUT_SECONDS. A late result is freed by the helper.
+#define ILIB_RESOLVE_TIMEOUT_SECONDS 10
+typedef struct ILibResolveJob
+{
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	int refs;
+	int done;
+	int ret;
+	struct addrinfo *result;
+	struct addrinfo hints;
+	char *hostname;
+	char *service;
+} ILibResolveJob;
+static void ILibResolveJob_Release(ILibResolveJob *job)
+{
+	int last;
+	pthread_mutex_lock(&job->lock);
+	last = (--job->refs == 0);
+	pthread_mutex_unlock(&job->lock);
+	if (!last) { return; }
+	if (job->result != NULL) { freeaddrinfo(job->result); }
+	free(job->hostname); free(job->service);
+	pthread_mutex_destroy(&job->lock); pthread_cond_destroy(&job->cond);
+	free(job);
+}
+static void* ILibResolveJob_Thread(void *arg)
+{
+	ILibResolveJob *job = (ILibResolveJob*)arg;
+	struct addrinfo *res = NULL;
+	int r = getaddrinfo(job->hostname, job->service, &job->hints, &res);
+	pthread_mutex_lock(&job->lock);
+	job->ret = r;
+	job->result = (r == 0) ? res : NULL;
+	job->done = 1;
+	pthread_cond_signal(&job->cond);
+	pthread_mutex_unlock(&job->lock);
+	ILibResolveJob_Release(job);
+	return NULL;
+}
+// Returns 0 on success (caller owns *result and must freeaddrinfo it), or non-zero on failure/timeout
+static int ILibGetAddrInfoTimeout(const char *hostname, const char *service, const struct addrinfo *hints, struct addrinfo **result)
+{
+	ILibResolveJob *job = (ILibResolveJob*)calloc(1, sizeof(ILibResolveJob));
+	pthread_t t;
+	struct timespec dl;
+	int r = EAI_AGAIN;
+	*result = NULL;
+	if (job == NULL) { return getaddrinfo(hostname, service, hints, result); }
+	pthread_mutex_init(&job->lock, NULL);
+	pthread_cond_init(&job->cond, NULL);
+	job->refs = 2;
+	job->hints = *hints;
+	job->hostname = hostname != NULL ? strdup(hostname) : NULL;
+	job->service = service != NULL ? strdup(service) : NULL;
+	if (pthread_create(&t, NULL, ILibResolveJob_Thread, job) != 0)
+	{
+		ILibResolveJob_Release(job); ILibResolveJob_Release(job);
+		return getaddrinfo(hostname, service, hints, result); // Could not start a thread, fall back to blocking lookup
+	}
+	pthread_detach(t);
+	clock_gettime(CLOCK_REALTIME, &dl);
+	dl.tv_sec += ILIB_RESOLVE_TIMEOUT_SECONDS;
+	pthread_mutex_lock(&job->lock);
+	while (!job->done)
+	{
+		if (pthread_cond_timedwait(&job->cond, &job->lock, &dl) == ETIMEDOUT) { break; }
+	}
+	if (job->done)
+	{
+		r = job->ret;
+		*result = job->result;
+		job->result = NULL; // Ownership moves to the caller
+	}
+	pthread_mutex_unlock(&job->lock);
+	if (r == EAI_AGAIN && *result == NULL && hostname != NULL) { ILibLifecycleLog("DNS lookup for '%s' did not complete within %ds (or was refused), giving up", hostname, ILIB_RESOLVE_TIMEOUT_SECONDS); }
+	ILibResolveJob_Release(job);
+	return r;
+}
+#endif
+
 int ILibResolveEx3(char* hostname, char *service, struct sockaddr_in6* addr6, int addr6Count)
 {
 	int r, i = 0;
@@ -10997,7 +11100,7 @@ int ILibResolveEx3(char* hostname, char *service, struct sockaddr_in6* addr6, in
 	r = GetAddrInfoW(hname, svc, &hints, &result);
 	if (r != 0) { if (result != NULL) { FreeAddrInfoW(result); } return 0; }
 #else
-	r = getaddrinfo(hostname, service, &hints, &result);
+	r = ILibGetAddrInfoTimeout(hostname, service, &hints, &result);
 	if (r != 0) { if (result != NULL) { freeaddrinfo(result); } return 0; }
 #endif
 
@@ -11102,6 +11205,46 @@ void ILIBLOGMESSAGEX(char *format, ...)
 
 	ILIBLOGMESSSAGE(dest);
 }
+#define ILIB_LIFECYCLE_RING 64
+#define ILIB_LIFECYCLE_LINE 240
+static char g_lifecycleRing[ILIB_LIFECYCLE_RING][ILIB_LIFECYCLE_LINE];
+static volatile unsigned int g_lifecycleNext = 0;
+void ILibLifecycleLog(char *format, ...)
+{
+	char dest[ILIB_LIFECYCLE_LINE - 24];
+	va_list argptr;
+	time_t now = time(NULL);
+	struct tm *tmv;
+	char stamp[24] = { 0 };
+	unsigned int slot = g_lifecycleNext++ % ILIB_LIFECYCLE_RING;
+#ifndef WIN32
+	struct tm tmbuf;
+	tmv = gmtime_r(&now, &tmbuf);
+#else
+	tmv = gmtime(&now);
+#endif
+	if (tmv != NULL) { strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", tmv); }
+
+	va_start(argptr, format);
+	vsnprintf(dest, sizeof(dest), format, argptr);
+	va_end(argptr);
+
+	snprintf(g_lifecycleRing[slot], ILIB_LIFECYCLE_LINE, "%s %s\n", stamp, dest);
+	ILibCriticalLog(dest, NULL, 0, 0, 0); // No file:line prefix, these are not crash entries
+}
+#ifndef WIN32
+// Dump the ring, oldest first. Safe to call from another thread (e.g. a watchdog); entries may be mid-update, which is acceptable for diagnostics.
+void ILibLifecycleDump(int fd)
+{
+	unsigned int end = g_lifecycleNext, start = end > ILIB_LIFECYCLE_RING ? end - ILIB_LIFECYCLE_RING : 0, i;
+	for (i = start; i != end; ++i)
+	{
+		char *line = g_lifecycleRing[i % ILIB_LIFECYCLE_RING];
+		size_t n = strnlen(line, ILIB_LIFECYCLE_LINE);
+		if (n > 0 && write(fd, line, n) < 0) { return; }
+	}
+}
+#endif
 void ILIBLOGMESSAGEX2(uint32_t mask, char *format, ...)
 {
 	if ((_g_logMessageX & mask) == mask)

@@ -1646,6 +1646,11 @@ int ILibIsRunningOnChainThread(void* chain);
 #define ILIBCRITICALEXITMSG(code, msg) {printf("%s", ILibCriticalLog(msg, __FILE__, __LINE__, 0, 0)); exit(code);}
 #define ILIBLOGMESSSAGE(msg) ILibCriticalLog(msg, __FILE__, __LINE__, 0, 0)
 	void ILIBLOGMESSAGEX(char *format, ...);
+	// Always-on lifecycle trail: written to the persisted log file and kept in an in-memory ring so a watchdog can dump the last events of a wedged process
+	void ILibLifecycleLog(char *format, ...);
+#ifndef WIN32
+	void ILibLifecycleDump(int fd);
+#endif
 	void ILIBLOGMESSAGEX2(uint32_t m, char *format, ...);
 	void ILIBLOGMESSAGEX2_SetMask(uint32_t m);
 
