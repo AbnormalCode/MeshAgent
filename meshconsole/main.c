@@ -79,6 +79,7 @@ void BreakSink(int s)
 #if defined(_POSIX) && defined(__linux__)
 #include <pthread.h>
 #include <syslog.h>
+#include <fcntl.h>
 #include <time.h>
 // ---------------------------------------------------------------------------
 // Event loop watchdog (Linux)
@@ -116,6 +117,19 @@ static void* MeshLoopWatchdogThread(void *arg)
 		stalled += MESH_LOOP_HEARTBEAT_SECONDS;
 		if (stalled >= g_loopWatchdogSeconds)
 		{
+			if (ILibCriticalLogFilename != NULL)
+			{
+				// Leave the evidence in the agent log: what the loop was last doing before it stopped
+				int fd = open(ILibCriticalLogFilename, O_WRONLY | O_APPEND | O_CREAT, 0644);
+				if (fd >= 0)
+				{
+					char hdr[160];
+					int n = snprintf(hdr, sizeof(hdr), "\r\n[watchdog] event loop stalled for %d seconds; last lifecycle events follow, then the agent exits\n", stalled);
+					if (n > 0 && write(fd, hdr, (size_t)n) < 0) {}
+					ILibLifecycleDump(fd);
+					close(fd);
+				}
+			}
 			openlog("meshagent", LOG_PID, LOG_DAEMON);
 			syslog(LOG_CRIT, "event loop stalled for %d seconds, exiting so the service manager can restart the agent", stalled);
 			fprintf(stderr, "meshagent: event loop stalled for %d seconds, exiting\n", stalled);

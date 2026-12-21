@@ -3644,6 +3644,7 @@ void MeshServer_ControlChannel_IdleTimeout_PongTimeout(void *object)
 {
 	// We didn't receive a timely PONG response, so we must disconnect the control channel, and reconnect
 	MeshAgentHostContainer *agent = PingData2Agent(object);
+	ILibLifecycleLog("Control channel: no pong within 5s, dropping connection");
 
 	if (agent->controlChannelDebug != 0)
 	{
@@ -3767,6 +3768,7 @@ void MeshServer_OnResponse(ILibWebClient_StateObject WebStateObject, int Interru
 			X509* peer = ILibWebClient_SslGetCert(WebStateObject);
 			agent->serverAuthState = 0; // We are not authenticated. Bitmask: 1 = Server Auth, 2 = Agent Auth.
 			agent->serverConnectionState = 2;
+			ILibLifecycleLog("Control channel connected (TLS up, awaiting authentication)");
 
 			// Send the ServerID to the server, this is useful for the server to use the correct certificate to authenticate.
 			MeshCommand_BinaryPacket_ServerId *serveridcmd = (MeshCommand_BinaryPacket_ServerId*)ILibScratchPad2;
@@ -3817,6 +3819,7 @@ void MeshServer_OnResponse(ILibWebClient_StateObject WebStateObject, int Interru
 			break;
 		}
 		case ILibWebClient_ReceiveStatus_Complete: // Disconnection
+			ILibLifecycleLog("Control channel disconnected (authState=%d)", (int)agent->serverAuthState);
 			if (agent->controlChannelDebug != 0)
 			{
 				printf("Control Channel Disconnected [%d]...\n", ILibWebClient_GetDescriptorValue_FromStateObject(WebStateObject));
@@ -3882,6 +3885,7 @@ void MeshServer_OnResponse(ILibWebClient_StateObject WebStateObject, int Interru
 		if (ILibIsChainBeingDestroyed(agent->chain)) { return; }
 		ILibRemoteLogging_printf(ILibChainGetLogger(ILibWebClient_GetChainFromWebStateObject(WebStateObject)), ILibRemoteLogging_Modules_Agent_GuardPost, ILibRemoteLogging_Flags_VerbosityLevel_1, "Agent Host Container: Mesh Server Connection Error, trying again later.");
 		printf("Mesh Server Connection Error [%d]\n", ILibWebClient_GetDescriptorValue_FromStateObject(WebStateObject));
+		ILibLifecycleLog("Connection error, will retry");
 
 		agent->autoproxy_status = 0;
 		if (agent->logUpdate != 0) 
@@ -3930,6 +3934,7 @@ void MeshServer_ConnectEx_NetworkError(void *j)
 	agent->serverConnectionState = 0; // We are cancelling connection request
 
 	printf("Network Timeout occurred...\n");
+	ILibLifecycleLog("Connect attempt timed out after 20s, cancelling");
 
 	// OnResponse schedules the retry; a second attempt can reenter proxy discovery.
 	ILibWebClient_CancelRequest(request);
@@ -4218,6 +4223,7 @@ void MeshServer_ConnectEx(MeshAgentHostContainer *agent)
 		}
 	}
 
+	ILibLifecycleLog("Connecting to %s (resolved=%s, proxy=%d)", serverUrl, meshServer.sin6_family == AF_UNSPEC ? "NO" : ILibRemoteLogging_ConvertAddress((struct sockaddr*)&meshServer), useproxy != 0 ? 1 : 0);
 	ILibRemoteLogging_printf(ILibChainGetLogger(agent->chain), ILibRemoteLogging_Modules_Agent_GuardPost, ILibRemoteLogging_Flags_VerbosityLevel_1, "AgentCore: Attempting connection to: %s", serverUrl);
 	ILibDestructParserResults(rs);
 
@@ -4512,6 +4518,7 @@ void MeshServer_Connect(MeshAgentHostContainer *agent)
 			delay = agent->retryTime + (timeout % agent->retryTime);		// Random value between current value and double the current value
 		}
 		printf("AutoRetry Connect in %d milliseconds\n", delay);
+		ILibLifecycleLog("Retrying connection in %d ms", delay);
 		if (agent->timerLogging != 0) { ILIBLOGMESSAGEX(" >> Retry Timer set for %d milliseconds", delay); agent->retryTimerSet = 1; }
 		ILibLifeTime_AddEx(ILibGetBaseTimer(agent->chain), agent, delay, (ILibLifeTime_OnCallback)MeshServer_ConnectEx, NULL);
 		agent->retryTime = delay;
@@ -4822,6 +4829,7 @@ void MeshAgent_AgentMode_IPAddressChanged_Handler(ILibIPAddressMonitor sender, v
 
 	if (agentHost->serverConnectionState == 0)
 	{
+		ILibLifecycleLog("Network change detected while idle, retry timer reset to 3s");
 		ILibRemoteLogging_printf(ILibChainGetLogger(agentHost->chain), ILibRemoteLogging_Modules_Microstack_Generic | ILibRemoteLogging_Modules_ConsolePrint, ILibRemoteLogging_Flags_VerbosityLevel_1, "Network State Change detected... Resetting connection timeout");
 		ILibLifeTime_Remove(ILibGetBaseTimer(agentHost->chain), agentHost);
 
@@ -4833,6 +4841,7 @@ void MeshAgent_AgentMode_IPAddressChanged_Handler(ILibIPAddressMonitor sender, v
 		// We believe we are connected, but the network just changed, so the socket may be dead.
 		// Probe it now: if no pong arrives within 5 seconds, the control channel is dropped and re-established,
 		// rather than waiting for the next idle ping (up to controlChannel_idleTimeout_seconds).
+		ILibLifecycleLog("Network change detected while connected, probing control channel");
 		ILibRemoteLogging_printf(ILibChainGetLogger(agentHost->chain), ILibRemoteLogging_Modules_Microstack_Generic | ILibRemoteLogging_Modules_ConsolePrint, ILibRemoteLogging_Flags_VerbosityLevel_1, "Network State Change detected... Probing control channel");
 		MeshServer_ControlChannel_IdleTimeout(agentHost->controlChannel, agentHost);
 	}
@@ -5099,6 +5108,13 @@ int MeshAgent_AgentMode(MeshAgentHostContainer *agentHost, int paramLen, char **
 	{
 		ILibCriticalLog_CapMode = ILibAppendStringToDisk_Cap_Truncate;
 	}
+	else if (ILibCriticalLog_CapMode == ILibAppendStringToDisk_Cap_Stop)
+	{
+		// The lifecycle trail is always on, so by default rotate instead of going silent once the size cap is reached.
+		ILibCriticalLog_CapMode = ILibAppendStringToDisk_Cap_Rotate;
+		ILibCriticalLog_RotateCount = 2;
+	}
+	ILibLifecycleLog("Agent started, pid=%d, commit=%s", (int)getpid(), SOURCE_COMMIT_DATE);
 
 #ifdef WIN32
 	if (agentHost->noCertStore == 0) { agentHost->noCertStore = ILibSimpleDataStore_Get(agentHost->masterDb, "nocertstore", NULL, 0); }

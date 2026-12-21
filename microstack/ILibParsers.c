@@ -11052,6 +11052,7 @@ static int ILibGetAddrInfoTimeout(const char *hostname, const char *service, con
 		job->result = NULL; // Ownership moves to the caller
 	}
 	pthread_mutex_unlock(&job->lock);
+	if (r == EAI_AGAIN && *result == NULL && hostname != NULL) { ILibLifecycleLog("DNS lookup for '%s' did not complete within %ds (or was refused), giving up", hostname, ILIB_RESOLVE_TIMEOUT_SECONDS); }
 	ILibResolveJob_Release(job);
 	return r;
 }
@@ -11204,6 +11205,46 @@ void ILIBLOGMESSAGEX(char *format, ...)
 
 	ILIBLOGMESSSAGE(dest);
 }
+#define ILIB_LIFECYCLE_RING 64
+#define ILIB_LIFECYCLE_LINE 240
+static char g_lifecycleRing[ILIB_LIFECYCLE_RING][ILIB_LIFECYCLE_LINE];
+static volatile unsigned int g_lifecycleNext = 0;
+void ILibLifecycleLog(char *format, ...)
+{
+	char dest[ILIB_LIFECYCLE_LINE - 24];
+	va_list argptr;
+	time_t now = time(NULL);
+	struct tm *tmv;
+	char stamp[24] = { 0 };
+	unsigned int slot = g_lifecycleNext++ % ILIB_LIFECYCLE_RING;
+#ifndef WIN32
+	struct tm tmbuf;
+	tmv = gmtime_r(&now, &tmbuf);
+#else
+	tmv = gmtime(&now);
+#endif
+	if (tmv != NULL) { strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", tmv); }
+
+	va_start(argptr, format);
+	vsnprintf(dest, sizeof(dest), format, argptr);
+	va_end(argptr);
+
+	snprintf(g_lifecycleRing[slot], ILIB_LIFECYCLE_LINE, "%s %s\n", stamp, dest);
+	ILibCriticalLog(dest, NULL, 0, 0, 0); // No file:line prefix, these are not crash entries
+}
+#ifndef WIN32
+// Dump the ring, oldest first. Safe to call from another thread (e.g. a watchdog); entries may be mid-update, which is acceptable for diagnostics.
+void ILibLifecycleDump(int fd)
+{
+	unsigned int end = g_lifecycleNext, start = end > ILIB_LIFECYCLE_RING ? end - ILIB_LIFECYCLE_RING : 0, i;
+	for (i = start; i != end; ++i)
+	{
+		char *line = g_lifecycleRing[i % ILIB_LIFECYCLE_RING];
+		size_t n = strnlen(line, ILIB_LIFECYCLE_LINE);
+		if (n > 0 && write(fd, line, n) < 0) { return; }
+	}
+}
+#endif
 void ILIBLOGMESSAGEX2(uint32_t mask, char *format, ...)
 {
 	if ((_g_logMessageX & mask) == mask)
